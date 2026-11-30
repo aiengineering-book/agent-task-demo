@@ -1,0 +1,78 @@
+
+Part 1: worker 1 killed (SIGKILL) at each point, worker 2 recovers.
+A clean run sends 1 email and makes 3 paid LLM calls.
+
+┌─────────┬─────────────────────────────┬───────────────────┬───────────────────┬──────────────────┐
+│ (index) │ crash at                    │ restart           │ markers           │ keyed            │
+├─────────┼─────────────────────────────┼───────────────────┼───────────────────┼──────────────────┤
+│ 0       │ 'before:plan'               │ '1 email, 3 LLM'  │ '1 email, 3 LLM'  │ '1 email, 3 LLM' │
+│ 1       │ 'after-call:plan'           │ '1 email, 4 LLM'  │ '1 email, 4 LLM'  │ '1 email, 4 LLM' │
+│ 2       │ 'after-marker:plan'         │ '1 email, 4 LLM'  │ '1 email, 3 LLM'  │ '1 email, 3 LLM' │
+│ 3       │ 'before:research'           │ '1 email, 4 LLM'  │ '1 email, 3 LLM'  │ '1 email, 3 LLM' │
+│ 4       │ 'after-call:research'       │ '1 email, 5 LLM'  │ '1 email, 4 LLM'  │ '1 email, 4 LLM' │
+│ 5       │ 'after-marker:research'     │ '1 email, 5 LLM'  │ '1 email, 3 LLM'  │ '1 email, 3 LLM' │
+│ 6       │ 'before:send_email'         │ '1 email, 5 LLM'  │ '1 email, 3 LLM'  │ '1 email, 3 LLM' │
+│ 7       │ 'after-call:send_email'     │ '2 emails, 5 LLM' │ '2 emails, 3 LLM' │ '1 email, 3 LLM' │
+│ 8       │ 'after-marker:send_email'   │ '2 emails, 5 LLM' │ '1 email, 3 LLM'  │ '1 email, 3 LLM' │
+│ 9       │ 'before:write_report'       │ '2 emails, 5 LLM' │ '1 email, 3 LLM'  │ '1 email, 3 LLM' │
+│ 10      │ 'after-call:write_report'   │ '2 emails, 6 LLM' │ '1 email, 4 LLM'  │ '1 email, 4 LLM' │
+│ 11      │ 'after-marker:write_report' │ '1 email, 3 LLM'  │ '1 email, 3 LLM'  │ '1 email, 3 LLM' │
+└─────────┴─────────────────────────────┴───────────────────┴───────────────────┴──────────────────┘
+┌─────────┬───────────┬──────────────┬─────────────────┬─────────────────────────┬───────────┐
+│ (index) │ strategy  │ crash points │ duplicate email │ extra LLM calls (total) │ task done │
+├─────────┼───────────┼──────────────┼─────────────────┼─────────────────────────┼───────────┤
+│ 0       │ 'restart' │ 12           │ 4               │ 18                      │ 12        │
+│ 1       │ 'markers' │ 12           │ 1               │ 3                       │ 12        │
+│ 2       │ 'keyed'   │ 12           │ 0               │ 3                       │ 12        │
+└─────────┴───────────┴──────────────┴─────────────────┴─────────────────────────┴───────────┘
+
+Part 2: worker 1 paused (SIGSTOP) mid-step, lease taken over, then resumed. 20 runs each.
+
+┌─────────┬───────────────────┬──────┬────────────────────┬──────────────────────┬────────────────────────────────────┐
+│ (index) │ variant           │ runs │ runs with 2 emails │ paid LLM calls (avg) │ runs where w1 wrote after takeover │
+├─────────┼───────────────────┼──────┼────────────────────┼──────────────────────┼────────────────────────────────────┤
+│ 0       │ 'markers'         │ 20   │ 20                 │ '5.0'                │ 20                                 │
+│ 1       │ 'keyed'           │ 20   │ 0                  │ '5.0'                │ 20                                 │
+│ 2       │ 'keyed + fencing' │ 20   │ 0                  │ '4.0'                │ 0                                  │
+└─────────┴───────────────────┴──────┴────────────────────┴──────────────────────┴────────────────────────────────────┘
+
+First run of each variant, from the moment worker 1 resumed:
+
+markers:
+  +   0 ms  w1  step-done research
+  +   0 ms  w1  call-start send_email
+  +  16 ms  w2  step-done research
+  +  16 ms  w2  call-start send_email
+  + 158 ms  w1  step-done send_email
+  + 158 ms  w1  call-start write_report
+  + 172 ms  w2  step-done send_email
+  + 172 ms  w2  call-start write_report
+  + 315 ms  w1  step-done write_report
+  + 315 ms  w1  task-done
+  + 326 ms  w2  step-done write_report
+  + 327 ms  w2  task-done
+
+keyed:
+  +   0 ms  w1  step-done research
+  +   0 ms  w1  call-start send_email
+  +  10 ms  w2  step-done research
+  +  11 ms  w2  call-start send_email
+  + 163 ms  w1  step-done send_email
+  + 163 ms  w1  call-start write_report
+  + 166 ms  w2  step-done send_email
+  + 166 ms  w2  call-start write_report
+  + 323 ms  w1  step-done write_report
+  + 323 ms  w1  task-done
+  + 326 ms  w2  step-done write_report
+  + 326 ms  w2  task-done
+
+keyed + fencing:
+  +   0 ms  w1  lost-lease
+  +  18 ms  w2  step-done research
+  +  18 ms  w2  call-start send_email
+  + 180 ms  w2  step-done send_email
+  + 180 ms  w2  call-start write_report
+  + 342 ms  w2  step-done write_report
+  + 343 ms  w2  task-done
+
+All checks passed.

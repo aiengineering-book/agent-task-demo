@@ -65,3 +65,30 @@ This is a teaching demo, not a template for production.
 - Heartbeats are sent, and the demo checks they appear on an idle stream. It does not check that they stop a proxy or load balancer from closing an idle connection, because there is no proxy in front of it.
 - There is no queue, so "cancelled before it started" cannot occur.
 - The side effect is an entry in an in-memory array. Real side effects (emails, API calls) need idempotency keys so a retry doesn't repeat them.
+
+## Durable steps: what happens when the worker dies
+
+The demo above keeps tasks in memory, so a server restart loses them. `src/durable/` moves the task into SQLite (Node's built-in `node:sqlite`, so Node 22.13 or later), runs it in a separate worker process, and kills that process on purpose.
+
+```bash
+npm run durable            # about 3.5 minutes, no API key
+TRACE=1 npm run durable    # also prints a timeline of the paused-worker runs
+```
+
+The Agent has four steps: `plan` and `research` (paid LLM calls), `send_email` (an external side effect), and `write_report` (an LLM call, then a local DB write that marks the task done). The LLM and the mail service are mock HTTP servers that count every call.
+
+A worker claims a task with a lease (`lease_until`) and renews it while it runs. Every claim increments the task's `epoch`. Three recovery strategies:
+
+| Strategy | What a resumed run does |
+|---|---|
+| `restart` | Runs every step again |
+| `markers` | Skips steps that have a row in the `steps` table, reusing their stored output |
+| `keyed` | `markers`, and the email carries an `Idempotency-Key` that the mail service deduplicates |
+
+**Part 1** kills worker 1 with `SIGKILL` at each of 12 points: before each step, after its call returned but before its marker was written, and after the marker. Worker 2 picks up the task once the lease expires.
+
+**Part 2** freezes worker 1 with `SIGSTOP` mid-step, lets its lease expire, starts worker 2, and resumes worker 1 while worker 2 is working. It compares `markers`, `keyed`, and `keyed` with fencing (`FENCE=1`: every write checks that the epoch is still this worker's).
+
+The output of the committed run is in `results/durable-2026-11-30.txt`. The script asserts the outcomes it reports and exits non-zero if any check fails.
+
+Limits: one machine, one task, and SQLite with two processes. The mock services answer in a fixed 150 ms, so in Part 2 worker 2 always trails worker 1 by the same margin. Other timings would interleave the two differently. The mock LLM has no idempotency, so a call whose result was lost is always paid twice.
