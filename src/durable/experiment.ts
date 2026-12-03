@@ -132,8 +132,16 @@ const delivered = () => calls.mail.filter((m) => m.delivered).length;
 
 // ---------------- part 1: crash matrix ----------------
 
-type CrashRow = { strategy: string; crashAt: string; emails: number; llmCalls: number; status: string };
+type CrashRow = {
+  strategy: string;
+  crashAt: string;
+  emails: number;
+  llmCalls: number;
+  status: string;
+  openDispatches: number; // email attempts whose outcome was never recorded
+};
 const crashRows: CrashRow[] = [];
+let exampleJournal: unknown[] = []; // the dispatches table after keyed, after-call:send_email
 
 for (const strategy of ['restart', 'markers', 'keyed']) {
   for (const step of STEPS) {
@@ -152,7 +160,24 @@ for (const strategy of ['restart', 'markers', 'keyed']) {
       assert.equal(r2.code, 0, `${strategy} ${crashAt}: worker 2 should finish cleanly`);
 
       const task = db.prepare(`SELECT status FROM tasks WHERE id = 'task-1'`).get() as { status: string };
-      crashRows.push({ strategy, crashAt, emails: delivered(), llmCalls: calls.llm.length, status: task.status });
+      const open = db.prepare(`SELECT COUNT(*) AS n FROM dispatches WHERE completed_at IS NULL`).get() as { n: number };
+      crashRows.push({
+        strategy,
+        crashAt,
+        emails: delivered(),
+        llmCalls: calls.llm.length,
+        status: task.status,
+        openDispatches: open.n,
+      });
+      if (strategy === 'keyed' && crashAt === 'after-call:send_email') {
+        exampleJournal = db
+          .prepare(
+            `SELECT worker, epoch, attempt, idempotency_key, message_id,
+                    CASE WHEN completed_at IS NULL THEN 'outcome unknown' ELSE 'completed' END AS state
+               FROM dispatches ORDER BY epoch`
+          )
+          .all();
+      }
       cleanup();
     }
   }
@@ -252,9 +277,16 @@ const summary = ['restart', 'markers', 'keyed'].map((s) => {
     'duplicate email': rows.filter((r) => r.emails > 1).length,
     'extra LLM calls (total)': rows.reduce((n, r) => n + r.llmCalls - 3, 0),
     'task done': rows.filter((r) => r.status === 'done').length,
+    'open dispatch rows': s === 'restart' ? 'n/a (no journal)' : rows.reduce((n, r) => n + r.openDispatches, 0),
   };
 });
 console.table(summary);
+
+console.log(
+  '\nThe email journal (`dispatches`) after keyed, crash at after-call:send_email.\n' +
+    "Worker 1's attempt stays open: the email went out, but nothing recorded it.\n"
+);
+console.table(exampleJournal);
 
 console.log(`\nPart 2: worker 1 paused (SIGSTOP) mid-step, lease taken over, then resumed. ${ZOMBIE_RUNS} runs each.\n`);
 console.table(zombieRows);
@@ -268,6 +300,10 @@ for (const r of crashRows) {
     assert.equal(r.emails, r.crashAt === 'after-call:send_email' ? 2 : 1, `markers ${r.crashAt}`);
 }
 const fenced = zombieRows.find((z) => z.variant === 'keyed + fencing')!;
+// Only a crash between the call and its record leaves an open dispatch row.
+for (const r of crashRows.filter((x) => x.strategy !== 'restart')) {
+  assert.equal(r.openDispatches, r.crashAt === 'after-call:send_email' ? 1 : 0, `${r.strategy} ${r.crashAt}: open dispatches`);
+}
 assert.equal(fenced['runs with 2 emails'], 0);
 assert.equal(fenced['runs where w1 wrote after takeover'], 0);
 console.log('\nAll checks passed.');

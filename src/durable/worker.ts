@@ -21,6 +21,11 @@ import { openDb, tx } from './db.js';
 // worker's. A worker whose lease was taken over then fails its next write and
 // stops, instead of carrying on next to the new owner.
 //
+// With markers or keyed, the email step is also journalled in `dispatches`:
+// a row before the call, completed with the provider's message ID afterwards.
+// A crash between the two leaves the row open, recording that the outcome is
+// unknown rather than that the step failed.
+//
 // CRASH_AT=<phase>:<step> kills the process with SIGKILL at that point, where
 // phase is one of:
 //   before        before the step starts
@@ -49,7 +54,7 @@ function maybeCrash(phase: string, step: string) {
 
 class LostLease extends Error {}
 
-type Task = { id: string; epoch: number };
+type Task = { id: string; epoch: number; attempts: number };
 
 function claim(): Task | undefined {
   const now = Date.now();
@@ -61,7 +66,7 @@ function claim(): Task | undefined {
         WHERE id = (SELECT id FROM tasks
                      WHERE status = 'pending' OR (status = 'running' AND lease_until < ?)
                      LIMIT 1)
-    RETURNING id, epoch`
+    RETURNING id, epoch, attempts`
     )
     .get(workerId, now + leaseMs, now) as Task | undefined;
 }
@@ -102,9 +107,40 @@ async function callLlm(step: string, input: string): Promise<string> {
   return ((await res.json()) as { text: string }).text;
 }
 
+const idempotencyKey = (task: Task) => (strategy === 'keyed' ? `${task.id}:send_email` : null);
+
+/** Records that the email is about to go out. Fenced, like every write. */
+function recordDispatch(task: Task) {
+  if (strategy === 'restart') return;
+  tx(db, () => {
+    checkFence(task);
+    db.prepare(
+      `INSERT INTO dispatches (task_id, step, epoch, attempt, worker, idempotency_key, dispatched_at)
+       VALUES (?, 'send_email', ?, ?, ?, ?, ?)`
+    ).run(task.id, task.epoch, task.attempts, workerId, idempotencyKey(task), Date.now());
+  });
+}
+
+/** The marker and the dispatch's completion commit together. */
+function completeEmail(task: Task, messageId: string) {
+  if (strategy === 'restart') return;
+  tx(db, () => {
+    checkFence(task);
+    db.prepare(
+      `INSERT INTO steps (task_id, step, output, worker) VALUES (?, 'send_email', ?, ?)
+       ON CONFLICT (task_id, step) DO UPDATE SET output = excluded.output, worker = excluded.worker`
+    ).run(task.id, messageId, workerId);
+    db.prepare(
+      `UPDATE dispatches SET completed_at = ?, message_id = ?
+        WHERE task_id = ? AND step = 'send_email' AND epoch = ?`
+    ).run(Date.now(), messageId, task.id, task.epoch);
+  });
+}
+
 async function sendEmail(task: Task, body: string): Promise<string> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  if (strategy === 'keyed') headers['Idempotency-Key'] = `${task.id}:send_email`;
+  const key = idempotencyKey(task);
+  if (key) headers['Idempotency-Key'] = key;
   const res = await fetch(mailUrl, {
     method: 'POST',
     headers,
@@ -138,9 +174,10 @@ async function runTask(task: Task) {
       log({ ev: 'call-start', step });
 
       if (step === 'send_email') {
+        recordDispatch(task);
         outputs[step] = await sendEmail(task, outputs.research!);
         maybeCrash('after-call', step);
-        writeMarker(task, step, outputs[step]);
+        completeEmail(task, outputs[step]);
       } else if (step === 'write_report') {
         const report = await callLlm(step, `${outputs.plan} | ${outputs.research}`);
         maybeCrash('after-call', step);

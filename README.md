@@ -85,10 +85,12 @@ A worker claims a task with a lease (`lease_until`) and renews it while it runs.
 | `markers` | Skips steps that have a row in the `steps` table, reusing their stored output |
 | `keyed` | `markers`, and the email carries an `Idempotency-Key` that the mail service deduplicates |
 
+With `markers` and `keyed`, the email step is also journalled in a `dispatches` table: a row (task, step, epoch, attempt, idempotency key) is written before the call, and completed with the provider's message ID afterwards, in the same transaction as the step's marker. A row left without a completion means "outcome unknown", not "failed": the email may or may not have gone out. That is the list an operator reconciles, especially once the provider's idempotency key has expired.
+
 **Part 1** kills worker 1 with `SIGKILL` at each of 12 points: before each step, after its call returned but before its marker was written, and after the marker. Worker 2 picks up the task once the lease expires.
 
 **Part 2** freezes worker 1 with `SIGSTOP` mid-step, lets its lease expire, starts worker 2, and resumes worker 1 while worker 2 is working. It compares `markers`, `keyed`, and `keyed` with fencing (`FENCE=1`: every write checks that the epoch is still this worker's).
 
-The output of the committed run is in `results/durable-2026-11-30.txt`. The script asserts the outcomes it reports and exits non-zero if any check fails.
+The output of the latest run is in `results/durable-2026-12-03.txt`, which adds the dispatch journal; `results/durable-2026-11-30.txt` is the run the article reports. Both give the same Part 1 and Part 2 numbers. The script asserts the outcomes it reports and exits non-zero if any check fails.
 
 Limits: one machine, one task, and SQLite with two processes. The mock services answer in a fixed 150 ms, so in Part 2 worker 2 always trails worker 1 by the same margin. Other timings would interleave the two differently. The mock LLM has no idempotency, so a call whose result was lost is always paid twice.

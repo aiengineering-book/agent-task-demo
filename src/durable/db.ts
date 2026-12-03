@@ -9,6 +9,11 @@ import { DatabaseSync } from 'node:sqlite';
 //        "completion marker", and because it stores the output, it is also a
 //        small journal: a resumed run reads earlier outputs instead of
 //        recomputing them.
+// dispatches: one row per attempt at an external side effect, written before
+//        the call goes out and completed after it returns. A row without
+//        `completed_at` means "outcome unknown": the call may or may not have
+//        reached the provider. That is what an operator reconciles, using the
+//        idempotency key or the provider's message ID.
 
 export function openDb(path: string): DatabaseSync {
   const db = new DatabaseSync(path);
@@ -34,6 +39,18 @@ export function initDb(db: DatabaseSync) {
       output  TEXT NOT NULL,
       worker  TEXT NOT NULL,
       PRIMARY KEY (task_id, step)
+    );
+    CREATE TABLE IF NOT EXISTS dispatches (
+      task_id         TEXT NOT NULL,
+      step            TEXT NOT NULL,
+      epoch           INTEGER NOT NULL,   -- which claim made this attempt
+      attempt         INTEGER NOT NULL,   -- tasks.attempts at the time
+      worker          TEXT NOT NULL,
+      idempotency_key TEXT,               -- NULL when the call carried none
+      dispatched_at   INTEGER NOT NULL,
+      completed_at    INTEGER,            -- NULL until the call's result is recorded
+      message_id      TEXT,               -- the provider's ID for what it did
+      PRIMARY KEY (task_id, step, epoch)
     );
   `);
 }
